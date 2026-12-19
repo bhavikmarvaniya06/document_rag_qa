@@ -26,9 +26,15 @@ class VectorDB:
         Finds the top_k most similar chunks to a query embedding.
         Returns the actual chunk dicts, not raw FAISS positions.
         """
+        if top_k <= 0 or self.index.ntotal == 0:
+            return []
+
         query_vector = np.array([query_embedding], dtype="float32")
 
-        distances, indices = self.index.search(query_vector, top_k)
+        _, indices = self.index.search(
+            query_vector,
+            min(top_k, self.index.ntotal)
+        )
 
         results = []
         for position in indices[0]:

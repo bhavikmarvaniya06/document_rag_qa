@@ -1,4 +1,5 @@
-from typing import List, Dict
+from functools import lru_cache
+from typing import List, Dict, Tuple
 from sentence_transformers import SentenceTransformer
 
 _embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
@@ -21,6 +22,14 @@ def embed_chunks(chunks: List[Dict[str, object]]) -> List[Dict[str, object]]:
     return chunks
 
 
+@lru_cache(maxsize=256)
+def _cached_query_embedding(query_text: str) -> Tuple[float, ...]:
+    return tuple(
+        float(value)
+        for value in _embedding_model.encode(query_text)
+    )
+
+
 def embed_query(query_text: str) -> List[float]:
     """
     Embeds a single user question the same way chunks were embedded.
@@ -28,4 +37,4 @@ def embed_query(query_text: str) -> List[float]:
     vector and the chunks' vectors won't live in the same space, and
     similarity comparison becomes meaningless.
     """
-    return _embedding_model.encode(query_text).tolist()
+    return list(_cached_query_embedding(query_text))

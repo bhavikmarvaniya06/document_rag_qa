@@ -1,12 +1,17 @@
-from langgraph.graph import StateGraph, END
+
 from typing import TypedDict, Optional, List, Dict, Tuple
+import time
+
+from langgraph.graph import StateGraph, END
 
 from pipeline.question_classifier import is_broad_question
 from pipeline.embedder import embed_query
 from pipeline.generator import generate_answer
-from pipeline.relevance import is_relevant
 
-MAX_RETRIEVAL_ATTEMPTS = 2   # 1 initial + 1 retry — caps the loop, avoids runaway cost
+
+# Keep context bounded for both focused and document-wide questions.
+NORMAL_QUESTION_TOP_K = 3
+BROAD_QUESTION_TOP_K = 10
 
 
 class RAGState(TypedDict):
@@ -14,7 +19,6 @@ class RAGState(TypedDict):
     current_query: str
     history: List[Tuple[str, str]]
     is_broad: Optional[bool]
-    is_relevant: Optional[bool]        
     context_chunks: Optional[List[Dict]]
     answer: Optional[str]
     provider: Optional[str]
@@ -24,70 +28,95 @@ class RAGState(TypedDict):
 def build_rag_graph(vector_db):
 
     def classify_question(state: RAGState) -> dict:
-        broad = is_broad_question(state["question"])
-        return {"is_broad": broad}
+        return {
+            "is_broad": is_broad_question(state["current_query"])
+        }
 
     def retrieve_narrow(state: RAGState) -> dict:
-        query_embedding = embed_query(state["current_query"])
-        chunks = vector_db.search(query_embedding, top_k=10)
+        start = time.perf_counter()
+
+        query_embedding = embed_query(
+            state["current_query"]
+        )
+
+        chunks = vector_db.search(
+            query_embedding,
+            top_k=NORMAL_QUESTION_TOP_K
+        )
+
+        elapsed = time.perf_counter() - start
+
+        print(
+            f"[PERFORMANCE] Retrieval: {elapsed:.3f}s | "
+            f"Chunks: {len(chunks)}"
+        )
+
         return {
             "context_chunks": chunks,
-            "retrieval_attempts": state["retrieval_attempts"] + 1,
+            "retrieval_attempts": (
+                state.get("retrieval_attempts", 0) + 1
+            )
         }
 
     def retrieve_broad(state: RAGState) -> dict:
-        chunks = vector_db.get_all_chunks()
-        return {"context_chunks": chunks}
+        start = time.perf_counter()
 
-    def check_relevance(state: RAGState) -> dict:
-        relevant = is_relevant(state["question"], state["context_chunks"])
-        return {"is_relevant": relevant}
+        query_embedding = embed_query(state["current_query"])
 
-    def reformulate_query(state: RAGState) -> dict:  
-        return {"current_query": state["question"]}
+        chunks = vector_db.search(
+            query_embedding,
+            top_k=BROAD_QUESTION_TOP_K
+        )
+
+        elapsed = time.perf_counter() - start
+
+        print(
+            f"[PERFORMANCE] Broad retrieval: {elapsed:.3f}s | "
+            f"Chunks: {len(chunks)}"
+        )
+
+        return {
+            "context_chunks": chunks
+        }
 
     def generate(state: RAGState) -> dict:
         answer, provider = generate_answer(
-            state["context_chunks"],
+            state["context_chunks"] or [],
             state["question"],
-            state["history"],
+            state.get("history") or []
         )
-        return {"answer": answer, "provider": provider}
+
+        return {
+            "answer": answer,
+            "provider": provider
+        }
 
     def route_after_classify(state: RAGState) -> str:
-        return "retrieve_broad" if state["is_broad"] else "retrieve_narrow"
+        if state["is_broad"]:
+            return "retrieve_broad"
 
-    def route_after_relevance(state: RAGState) -> str:
-        if state.get("is_relevant"):
-            return "generate"
-        if state["retrieval_attempts"] >= MAX_RETRIEVAL_ATTEMPTS:
-            return "generate"
-        return "reformulate_query"
+        return "retrieve_narrow"
 
     graph = StateGraph(RAGState)
+
     graph.add_node("classify_question", classify_question)
     graph.add_node("retrieve_narrow", retrieve_narrow)
     graph.add_node("retrieve_broad", retrieve_broad)
-    graph.add_node("check_relevance", check_relevance)
-    graph.add_node("reformulate_query", reformulate_query)
     graph.add_node("generate", generate)
 
     graph.set_entry_point("classify_question")
+
     graph.add_conditional_edges(
         "classify_question",
         route_after_classify,
-        {"retrieve_narrow": "retrieve_narrow", "retrieve_broad": "retrieve_broad"},
+        {
+            "retrieve_narrow": "retrieve_narrow",
+            "retrieve_broad": "retrieve_broad"
+        }
     )
 
-    graph.add_edge("retrieve_narrow", "check_relevance")
-    graph.add_conditional_edges(
-        "check_relevance",
-        route_after_relevance,
-        {"generate": "generate", "reformulate_query": "reformulate_query"},
-    )
-    graph.add_edge("reformulate_query", "retrieve_narrow")
-
-    graph.add_edge("retrieve_broad", "generate")   # broad path skips relevance check entirely
+    graph.add_edge("retrieve_narrow", "generate")
+    graph.add_edge("retrieve_broad", "generate")
     graph.add_edge("generate", END)
 
     return graph.compile()

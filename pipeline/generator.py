@@ -1,122 +1,216 @@
-from google import genai
-from google.genai import types, errors
-from groq import Groq
-from typing import List, Dict, Tuple, Optional
+
+import os
+import re
 import time
-import random
+from typing import List, Dict, Tuple, Optional
+
+from google import genai
+from google.genai import types
+from groq import Groq
+
 
 SYSTEM_INSTRUCTION = (
-    "You are a document Q&A assistant. Answer using the provided context. "
-    "If the exact answer isn't stated directly, but can be reasonably "
-    "inferred from the context (e.g. counting visible section headers), "
-    "do so and say it's an inference. Only say the information is not "
-    "available if there is genuinely nothing in the context related to "
-    "the question — don't refuse just because the exact phrasing isn't there."
+    "Answer from the document excerpts only. Be direct and concise, cite "
+    "page numbers, and say when the excerpts do not contain the answer. "
+    "Use recent conversation only to resolve follow-up references."
 )
 
 _gemini_client = genai.Client()
-_groq_client = Groq()  # reads GROQ_API_KEY from env — same pattern as genai.Client()
+_groq_client = Groq()
 
-MAX_RETRIES = 3           # 1 initial attempt + 3 retries = 4 total tries on Gemini
-BASE_DELAY_SECONDS = 1.0  # doubles each retry: ~1s, ~2s, ~4s
+# Keep the currently configured models; they can be changed through .env.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
-GROQ_FALLBACK_MODEL = "openai/gpt-oss-120b"
+MAX_OUTPUT_TOKENS = 400
 
 
-def _build_user_prompt(
-    context_block: str,
-    question: str,
-    history_block: str,
+def build_context(retrieved_chunks: List[Dict]) -> str:
+    parts = []
+
+    for chunk in retrieved_chunks or []:
+        text = str(chunk.get("text", "")).strip()
+        page = chunk.get("page", "?")
+
+        if text:
+            parts.append(f"[Page {page}] {text}")
+
+    return "\n\n".join(parts)
+
+
+def build_history(
+    conversation_history: Optional[List[Tuple[str, str]]],
+    question: str
 ) -> str:
     """
-    Builds the full prompt sent to whichever provider handles the request.
-
-    NOTE: previously this used implicit string-literal concatenation next to
-    a ternary, e.g.:
-        f"A" if history_block else "" f"B" f"C"
-    Adjacent string literals concatenate BEFORE the ternary is evaluated, so
-    that version silently collapsed to just f"A" whenever history_block was
-    non-empty — dropping context_block and question entirely on every
-    multi-turn question. Explicit `+` concatenation below avoids that trap.
+    Include the latest exchange only when the question refers to it.
     """
-    history_prefix = f"Previous conversation:\n{history_block}\n\n" if history_block else ""
+    history = conversation_history or []
+
+    if not history:
+        return ""
+
+    normalized_question = question.lower().strip()
+    follow_up_starts = (
+        "why", "how so", "how does it work", "tell me more", "explain more",
+        "continue", "go on", "elaborate", "what about", "what else",
+        "anything else", "give me more", "more details", "more detail",
+        "in detail", "with example", "give example", "give an example",
+        "give me an example", "show example", "show me an example",
+        "another example", "one more example", "how do you",
+        "can you explain", "can you elaborate"
+    )
+    refers_to_previous_turn = re.search(
+        r"\b(it|they|them|this|that|these|those|above|previous)\b",
+        normalized_question
+    )
+
+    if not refers_to_previous_turn and not normalized_question.startswith(follow_up_starts):
+        return ""
+
+    question, answer = history[-1]
+
     return (
-        history_prefix
-        + f"Context:\n{context_block}\n\n"
-        + f"Question: {question}"
+        f"Previous question: {str(question)[:200]}\n"
+        f"Previous answer: {str(answer)[:300]}"
     )
 
 
-def _call_groq(user_prompt: str) -> str:
-    """Fallback path — used when Gemini is rate-limited (429) or its retries
-    on transient 5xx errors are exhausted (i.e. genuinely down, not just a
-    bad millisecond)."""
+def build_prompt(context: str, question: str, history: str) -> str:
+    prompt = ""
+
+    if history:
+        prompt += f"Recent conversation:\n{history}\n\n"
+
+    prompt += (
+        f"Document excerpts:\n{context}\n\n"
+        f"Question: {question}\n\n"
+        "Give the most useful concise answer. Cite page numbers."
+    )
+
+    return prompt
+
+
+def call_gemini(prompt: str) -> str:
+    """
+    Stream Gemini output internally and combine the text.
+    This reduces waiting for the complete response on the provider side,
+    but the existing Flask JSON route still returns the final answer at once.
+    """
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        temperature=0.2,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=types.ThinkingConfig(
+            thinking_level="low"
+        )
+    )
+
+    pieces = []
+
+    stream = _gemini_client.models.generate_content_stream(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=config
+    )
+
+    for chunk in stream:
+        if getattr(chunk, "text", None):
+            pieces.append(chunk.text)
+
+    answer = "".join(pieces).strip()
+
+    if not answer:
+        raise RuntimeError("Gemini returned an empty answer.")
+
+    return answer
+
+
+def call_groq(prompt: str) -> str:
     response = _groq_client.chat.completions.create(
-        model=GROQ_FALLBACK_MODEL,
+        model=GROQ_MODEL,
         messages=[
-            {"role": "system", "content": SYSTEM_INSTRUCTION},
-            {"role": "user", "content": user_prompt},
+            {
+                "role": "system",
+                "content": SYSTEM_INSTRUCTION
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
         ],
         temperature=0.2,
-        max_tokens=1024,
+        max_tokens=MAX_OUTPUT_TOKENS
     )
-    return response.choices[0].message.content
+
+    answer = response.choices[0].message.content
+
+    if not answer:
+        raise RuntimeError("Groq returned an empty answer.")
+
+    return answer.strip()
 
 
 def generate_answer(
     retrieved_chunks: List[Dict[str, object]],
     question: str,
-    conversation_history: Optional[List[Tuple[str, str]]] = None,
-) -> Tuple[str,str]:
-    conversation_history = conversation_history or []
-    history_block = "\n\n".join(
-        f"Q: {past_q}\nA: {past_a}" for past_q, past_a in conversation_history
-    )
-    context_block = "\n\n".join(
-        f"[Page {chunk['page']}]: {chunk['text']}"
-        for chunk in retrieved_chunks
-    )
-    user_prompt = _build_user_prompt(context_block, question, history_block)
+    conversation_history: Optional[List[Tuple[str, str]]] = None
+) -> Tuple[str, str]:
 
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        temperature=0.2,
-        max_output_tokens=1024,
-        thinking_config=types.ThinkingConfig(thinking_level="low"),
+    total_start = time.perf_counter()
+
+    context = build_context(retrieved_chunks)
+    history = build_history(conversation_history, question)
+
+    prompt = build_prompt(
+        context,
+        question,
+        history
     )
 
-    for attempt in range(MAX_RETRIES + 1):
-        try:
-            response = _gemini_client.models.generate_content(
-                model="gemini-3.5-flash",
-                contents=user_prompt,
-                config=config,
-            )
-            return response.text,"Gemini"
+    print(
+        f"[PERFORMANCE] Context chunks: {len(retrieved_chunks or [])}, "
+        f"prompt characters: {len(prompt)}"
+    )
 
-        except errors.ServerError as gemini_error:
-            # 5xx (503 "overloaded" is the common one) — transient, Gemini's
-            # side. Give the existing backoff a chance to recover first;
-            # only fall back to a different provider once retries are
-            # genuinely exhausted.
-            if attempt < MAX_RETRIES:
-                delay = BASE_DELAY_SECONDS * (2 ** attempt) + random.uniform(0, 0.5)
-                time.sleep(delay)
-                continue
-            try:
-                return _call_groq(user_prompt),"groq" 
-            except Exception as groq_error:
-                raise RuntimeError(
-                    f"Both providers failed. Gemini: {gemini_error}. Groq: {groq_error}"
-                ) from groq_error
+    try:
+        llm_start = time.perf_counter()
 
-        except errors.ClientError as gemini_error:
-            status_code = getattr(gemini_error, "code", None)
-            if status_code == 429:
-                try:
-                    return _call_groq(user_prompt),"Groq"
-                except Exception as groq_error:
-                    raise RuntimeError(
-                        f"Both providers failed. Gemini: {gemini_error}. Groq: {groq_error}"
-                    ) from groq_error
-            raise
+        answer = call_gemini(prompt)
+
+        llm_time = time.perf_counter() - llm_start
+        total_time = time.perf_counter() - total_start
+
+        print(
+            f"[PERFORMANCE] Provider: Gemini | "
+            f"LLM: {llm_time:.2f}s | Total: {total_time:.2f}s"
+        )
+
+        return answer, "Gemini"
+
+    except Exception as exc:
+        print(
+            f"[PERFORMANCE] Gemini failed "
+            f"({type(exc).__name__}); using Groq fallback."
+        )
+
+    # Fallback provider
+    try:
+        llm_start = time.perf_counter()
+
+        answer = call_groq(prompt)
+
+        llm_time = time.perf_counter() - llm_start
+        total_time = time.perf_counter() - total_start
+
+        print(
+            f"[PERFORMANCE] Provider: Groq | "
+            f"LLM: {llm_time:.2f}s | Total: {total_time:.2f}s"
+        )
+
+        return answer, "Groq"
+
+    except Exception as groq_error:
+        raise RuntimeError(
+            f"Both AI providers failed. Groq error: {groq_error}"
+        ) from groq_error

@@ -180,6 +180,17 @@ This is deliberately *not* an agent in the LangChain sense — the LLM only answ
 - **Relevance rejection is now mitigated, not solved.** Part 1–3's retriever always returned its `top_k` nearest chunks with no relevance gate at all. Part 4's `check_relevance` node catches this *after* retrieval — an off-topic question can now trigger a retry rather than being answered confidently from irrelevant chunks — but since `reformulate_query` is currently a placeholder (see Part 4), a retry re-runs the same search and often returns the same chunks, so the mitigation is real but partial: the system now *notices* poor retrieval more often than before, but doesn't yet reliably *fix* it within the same request. A distance-threshold cutoff at the FAISS layer, or a genuine query-rewrite step, remain the more complete fixes.
 - Gemini's `429` rate limits are handled via Groq fallback (Part 3, model updated Part 4); Groq's `openai/gpt-oss-120b` free tier is listed at 30 RPM / 1K RPD / 8K TPM / 200K TPD as of mid-2026 — generous enough for demo-level traffic but not unlimited, and worth re-checking periodically since Groq's available models and limits have already changed once during this project.
 
+## Performance Optimizations
+
+The latest optimization pass reduces repeated work and bounds the context sent for answer generation:
+
+- Cache up to 256 query embeddings and reuse the compiled RAG graph for each uploaded document.
+- Retrieve up to 3 chunks for focused questions and 10 for broad questions instead of passing every document chunk.
+- Include recent conversation only when a question appears to be a follow-up, and limit how much history is included.
+- Try Gemini once and use Groq only if the primary request fails; keep the existing models and output-token limit.
+
+These are implementation changes; end-to-end response-time improvement has not been measured.
+
 ---
 
 ## Running locally
