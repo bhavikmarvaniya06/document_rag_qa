@@ -116,12 +116,14 @@ document-qa-rag/
 
 The latest optimization pass reduces repeated work and limits unnecessary processing.
 
-- Cache up to 256 query embeddings.
+- Cache up to 64 query embeddings.
 - Reuse the compiled RAG graph for each uploaded document.
 - Retrieve up to 3 chunks for focused questions and 10 for broad questions.
 - Include recent conversation context when a question appears to be a follow-up.
 - Limit unnecessary conversation history in prompts.
 - Try Gemini once and use Groq as a fallback when the primary request fails.
+- Reuse one embedding model, embed and index in small batches, and run one Gunicorn worker.
+- Limit PDFs to 200 pages, 900,000 extracted characters, and 2,000 chunks for bounded processing.
 - Preserve existing PDF upload and question-answering functionality.
 
 Note: End-to-end response-time improvement has not been measured.

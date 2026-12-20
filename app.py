@@ -9,6 +9,8 @@ import json
 import time
 import uuid
 import re
+import ctypes
+import ctypes.wintypes
 
 from collections import OrderedDict
 from typing import Dict
@@ -34,6 +36,8 @@ ALLOWED_EXTENSION = ".pdf"
 
 MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 200
+MAX_EXTRACTED_TEXT_CHARS = 900_000
+MAX_CHUNKS = 2_000
 
 MAX_SESSIONS = 3
 SESSION_TTL = 30 * 60
@@ -58,6 +62,69 @@ app.config["MAX_CONTENT_LENGTH"] = (
 )
 
 session_store: "OrderedDict[str, Dict[str, object]]" = OrderedDict()
+
+
+def _process_rss_mb():
+    if os.name == "nt":
+        try:
+            class ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.wintypes.DWORD),
+                    ("PageFaultCount", ctypes.wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t)
+                ]
+
+            counters = ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            get_process_memory_info = ctypes.windll.psapi.GetProcessMemoryInfo
+            get_process_memory_info.argtypes = [
+                ctypes.wintypes.HANDLE,
+                ctypes.POINTER(ProcessMemoryCounters),
+                ctypes.wintypes.DWORD
+            ]
+            get_process_memory_info.restype = ctypes.wintypes.BOOL
+            process_handle = ctypes.windll.kernel32.GetCurrentProcess()
+
+            if get_process_memory_info(
+                process_handle,
+                ctypes.byref(counters),
+                counters.cb
+            ):
+                return counters.WorkingSetSize / (1024 * 1024)
+        except (AttributeError, OSError):
+            pass
+
+        return None
+
+    try:
+        with open("/proc/self/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        return None
+
+    return None
+
+
+def log_memory(stage: str, **details) -> None:
+    rss_mb = _process_rss_mb()
+    rss_text = f"{rss_mb:.1f} MB" if rss_mb is not None else "unavailable"
+    detail_text = " ".join(
+        f"{key}={value}" for key, value in details.items()
+    )
+    detail_suffix = f" | {detail_text}" if detail_text else ""
+    print(
+        f"[MEMORY] {stage} | RSS={rss_text}{detail_suffix}",
+        flush=True
+    )
 
 
 # ---------------------------------------------------------
@@ -234,6 +301,12 @@ def get_session_data() -> Dict[str, object]:
     for sid in expired_sessions:
         session_store.pop(sid, None)
 
+    if expired_sessions:
+        print(
+            f"[SESSION] Removed {len(expired_sessions)} expired session(s).",
+            flush=True
+        )
+
     session_id = get_session_id()
 
     if session_id not in session_store:
@@ -248,6 +321,10 @@ def get_session_data() -> Dict[str, object]:
             "last_used": now,
             "document_name": None
         }
+        log_memory(
+            "session-created",
+            sessions=len(session_store)
+        )
 
     session_store[session_id]["last_used"] = now
     session_store.move_to_end(session_id)
@@ -323,6 +400,13 @@ def upload():
     pdf_file.save(save_path)
 
     upload_start = time.perf_counter()
+    extracted_pages = None
+    chunks = None
+    embedded_chunks = None
+    log_memory(
+        "upload-start",
+        file_mb=round(file_size / (1024 * 1024), 2)
+    )
 
     try:
 
@@ -330,6 +414,8 @@ def upload():
             with pdfplumber.open(save_path) as pdf:
                 page_count = len(pdf.pages)
 
+        except MemoryError:
+            raise
         except Exception:
             return jsonify({
                 "error": "Invalid or corrupted PDF."
@@ -348,7 +434,13 @@ def upload():
                 )
             }), 413
 
-        extracted_pages = extract_text_from_pdf(save_path)
+        try:
+            extracted_pages = extract_text_from_pdf(
+                save_path,
+                max_chars=MAX_EXTRACTED_TEXT_CHARS
+            )
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 413
 
         if not extracted_pages:
             return jsonify({
@@ -358,23 +450,54 @@ def upload():
                 )
             }), 422
 
+        extracted_characters = sum(
+            len(page["text"]) for page in extracted_pages
+        )
+        log_memory(
+            "text-extracted",
+            pages=page_count,
+            characters=extracted_characters
+        )
+
         chunks = chunk_text(extracted_pages)
+        del extracted_pages
+        extracted_pages = None
+        gc.collect()
 
         if not chunks:
             return jsonify({
                 "error": "Could not create text chunks from PDF."
             }), 422
 
+        if len(chunks) > MAX_CHUNKS:
+            return jsonify({
+                "error": (
+                    f"PDF creates {len(chunks)} text chunks. "
+                    f"The safe processing limit is {MAX_CHUNKS} chunks; "
+                    "please upload a shorter or less text-dense PDF."
+                )
+            }), 413
+
+        log_memory("chunks-created", chunks=len(chunks))
+        log_memory("embedding-start", chunks=len(chunks))
         embedded_chunks = embed_chunks(chunks)
+        log_memory("embedding-complete", chunks=len(embedded_chunks))
 
         session_data = get_session_data()
 
+        log_memory("indexing-start", chunks=len(embedded_chunks))
         new_vector_db = VectorDB(embedding_dim=384)
 
         new_vector_db.add_chunks(embedded_chunks)
 
+        session_data["rag_graph"] = None
         session_data["vector_db"] = new_vector_db
         session_data["rag_graph"] = build_rag_graph(new_vector_db)
+        gc.collect()
+        log_memory(
+            "indexing-complete",
+            chunks=new_vector_db.index.ntotal
+        )
 
         # Clear old conversation when a new PDF is uploaded.
         session_data["history"] = []
@@ -395,7 +518,16 @@ def upload():
             "chunks_indexed": len(embedded_chunks)
         })
 
-    except (FileNotFoundError, RuntimeError, MemoryError) as error:
+    except MemoryError:
+        app.logger.exception("Insufficient memory while processing PDF.")
+        return jsonify({
+            "error": (
+                "The PDF could not be processed within available memory. "
+                "Please try a shorter or less text-dense PDF."
+            )
+        }), 413
+
+    except (FileNotFoundError, RuntimeError) as error:
 
         app.logger.exception(error)
 
@@ -408,7 +540,9 @@ def upload():
         if os.path.exists(save_path):
             os.remove(save_path)
 
+        del extracted_pages, chunks, embedded_chunks
         gc.collect()
+        log_memory("upload-cleanup")
 
 
 # ---------------------------------------------------------

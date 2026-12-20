@@ -245,9 +245,7 @@ function setStatus(el, text, cls) {
   el.querySelector('.status-text').textContent = text;
 }
 
-// Safely parse a server response. If the server crashed or was killed for
-// exceeding memory, the proxy returns an HTML page instead of JSON — turn
-// that into a readable error instead of "Unexpected token '<'".
+// Safely parse proxy error pages instead of exposing a JSON parse error.
 async function parseResponse(response) {
   const text = await response.text();
   let data = null;
@@ -256,8 +254,7 @@ async function parseResponse(response) {
   if (!response.ok || !data) {
     let message = data && data.error;
     if (!message) {
-      message = "The server ran out of memory or restarted. Please re-upload a smaller PDF (under "
-        + MAX_FILE_MB + " MB) and try again.";
+      message = "The server is temporarily unavailable or restarted. Please try again; if it continues, upload a shorter or less text-dense PDF.";
     }
     const err = new Error(message);
     err.status = response.status;

@@ -14,12 +14,18 @@ class VectorDB:
         Adds embedded chunks to the FAISS index, keeping chunk_lookup
         in the exact same order so positions stay aligned.
         """
-        vectors = np.array(
-            [chunk["embedding"] for chunk in chunks],
-            dtype="float32"  # FAISS requires float32, not Python's default float64
-        )
-        self.index.add(vectors)
-        self.chunk_lookup.extend(chunks)
+        batch_size = 16
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start:start + batch_size]
+            vectors = np.asarray(
+                [chunk["embedding"] for chunk in batch],
+                dtype=np.float32
+            )
+            self.index.add(vectors)
+            self.chunk_lookup.extend(batch)
+
+            for chunk in batch:
+                del chunk["embedding"]
 
     def search(self, query_embedding: List[float], top_k: int = 10) -> List[Dict[str, object]]:
         """

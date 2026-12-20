@@ -2,7 +2,10 @@ import pdfplumber
 from typing import List, Dict
 
 
-def extract_text_from_pdf(pdf_path: str) -> List[Dict[str, object]]:
+def extract_text_from_pdf(
+    pdf_path: str,
+    max_chars: int = 900_000
+) -> List[Dict[str, object]]:
 
     """
     Extracts text from a PDF, page by page.
@@ -15,6 +18,7 @@ def extract_text_from_pdf(pdf_path: str) -> List[Dict[str, object]]:
     """
 
     extracted_pages: List[Dict[str, object]] = []
+    extracted_characters = 0
 
     try:
         with pdfplumber.open(pdf_path) as pdf:
@@ -22,6 +26,14 @@ def extract_text_from_pdf(pdf_path: str) -> List[Dict[str, object]]:
                 page_text = page.extract_text()
                 
                 if page_text:
+                    extracted_characters += len(page_text)
+                    if extracted_characters > max_chars:
+                        raise ValueError(
+                            "PDF contains too much extractable text to "
+                            f"process safely. The limit is {max_chars:,} "
+                            "characters."
+                        )
+
                     extracted_pages.append({
                         "page": page_number,
                         "text": page_text
@@ -29,6 +41,10 @@ def extract_text_from_pdf(pdf_path: str) -> List[Dict[str, object]]:
 
     except FileNotFoundError:
         raise FileNotFoundError(f"No PDF found at path: {pdf_path}")
+    except ValueError:
+        raise
+    except MemoryError:
+        raise
     except Exception as e:
         raise RuntimeError(f"Failed to extract text from PDF: {e}")
 

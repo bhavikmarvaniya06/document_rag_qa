@@ -1,8 +1,11 @@
 from functools import lru_cache
 from typing import List, Dict, Tuple
+
+import numpy as np
 from sentence_transformers import SentenceTransformer
 
 _embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+EMBEDDING_BATCH_SIZE = 16
 
 
 def embed_chunks(chunks: List[Dict[str, object]]) -> List[Dict[str, object]]:
@@ -10,19 +13,28 @@ def embed_chunks(chunks: List[Dict[str, object]]) -> List[Dict[str, object]]:
     Adds an 'embedding' vector to each chunk dict.
 
     Input:  [{"page": 1, "chunk_id": 0, "text": "..."}, ...]
-    Output: [{"page": 1, "chunk_id": 0, "text": "...", "embedding": [0.02, ...]}, ...]
+    Output chunks temporarily contain float32 embedding arrays for indexing.
     """
-    texts = [chunk["text"] for chunk in chunks]
+    for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
+        batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
+        texts = [chunk["text"] for chunk in batch]
+        embeddings = _embedding_model.encode(
+            texts,
+            batch_size=EMBEDDING_BATCH_SIZE,
+            convert_to_numpy=True,
+            show_progress_bar=False
+        )
 
-    embeddings = _embedding_model.encode(texts)
-
-    for chunk, embedding_vector in zip(chunks, embeddings):
-        chunk["embedding"] = embedding_vector.tolist()
+        for chunk, embedding_vector in zip(batch, embeddings):
+            chunk["embedding"] = np.asarray(
+                embedding_vector,
+                dtype=np.float32
+            )
 
     return chunks
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=64)
 def _cached_query_embedding(query_text: str) -> Tuple[float, ...]:
     return tuple(
         float(value)
