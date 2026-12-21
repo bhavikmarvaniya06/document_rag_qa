@@ -1,4 +1,5 @@
 
+import logging
 import os
 import re
 import time
@@ -9,14 +10,25 @@ from google.genai import types
 from groq import Groq
 
 
+logger = logging.getLogger(__name__)
+PROVIDER_TIMEOUT_SECONDS = 30
+
 SYSTEM_INSTRUCTION = (
     "Answer from the document excerpts only. Be direct and concise, cite "
     "page numbers, and say when the excerpts do not contain the answer. "
     "Use recent conversation only to resolve follow-up references."
 )
 
-_gemini_client = genai.Client()
-_groq_client = Groq()
+_gemini_client = genai.Client(
+    http_options=types.HttpOptions(
+        timeout=PROVIDER_TIMEOUT_SECONDS * 1000,
+        retryOptions=types.HttpRetryOptions(attempts=1)
+    )
+)
+_groq_client = Groq(
+    timeout=PROVIDER_TIMEOUT_SECONDS,
+    max_retries=0
+)
 
 # Keep the currently configured models; they can be changed through .env.
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
@@ -188,11 +200,10 @@ def generate_answer(
 
         return answer, "Gemini"
 
-    except Exception as exc:
-        print(
-            f"[PERFORMANCE] Gemini failed "
-            f"({type(exc).__name__}); using Groq fallback."
-        )
+    except MemoryError:
+        raise
+    except Exception:
+        logger.exception("Gemini generation failed; trying Groq fallback.")
 
     # Fallback provider
     try:
@@ -210,7 +221,10 @@ def generate_answer(
 
         return answer, "Groq"
 
+    except MemoryError:
+        raise
     except Exception as groq_error:
         raise RuntimeError(
-            f"Both AI providers failed. Groq error: {groq_error}"
+            "Both Gemini and Groq providers failed. "
+            "Please try again shortly."
         ) from groq_error

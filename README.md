@@ -122,7 +122,9 @@ The latest optimization pass reduces repeated work and limits unnecessary proces
 - Include recent conversation context when a question appears to be a follow-up.
 - Limit unnecessary conversation history in prompts.
 - Try Gemini once and use Groq as a fallback when the primary request fails.
+- Bound provider calls to 30 seconds and log Gemini fallback tracebacks server-side.
 - Reuse one embedding model, embed and index in small batches, and run one Gunicorn worker.
+- Use lightweight hash embeddings on Render to avoid embedding-model memory restarts.
 - Limit PDFs to 200 pages, 900,000 extracted characters, and 2,000 chunks for bounded processing.
 - Preserve existing PDF upload and question-answering functionality.
 

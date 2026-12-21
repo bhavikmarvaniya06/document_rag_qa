@@ -127,6 +127,9 @@ def log_memory(stage: str, **details) -> None:
     )
 
 
+log_memory("application-ready")
+
+
 # ---------------------------------------------------------
 # FOLLOW-UP QUESTION DETECTION
 # ---------------------------------------------------------
@@ -575,6 +578,12 @@ def ask():
             "error": "No document uploaded yet for this session."
         }), 400
 
+    log_memory(
+        "question-start",
+        chunks=vector_db.index.ntotal,
+        history_turns=len(history)
+    )
+
     try:
 
         # Detect and resolve follow-up questions.
@@ -634,6 +643,11 @@ def ask():
             f"Provider: {result.get('provider')} | "
             f"History: {len(session_data['history'])}"
         )
+        log_memory(
+            "question-complete",
+            provider=result.get("provider"),
+            response_seconds=round(total_time, 2)
+        )
 
         return jsonify({
             "answer": answer,
@@ -644,6 +658,7 @@ def ask():
     except Exception as error:
 
         app.logger.exception(error)
+        log_memory("question-failed", error_type=type(error).__name__)
 
         return jsonify({
             "error": (
